@@ -8,8 +8,9 @@ import {
   FileText, 
   UploadCloud, 
   ListTodo,
-  Search, // Added for Module 4 Query Engine
-  Bot // Added for Module 5 RAG Chatbot
+  Search, // Module 4 Query Engine
+  Bot,   // Module 5 RAG Chatbot
+  Workflow // Module 6 Agentic Workflow
 } from 'lucide-react';
 import { getApiUrl } from '@/lib/api';
 
@@ -20,7 +21,8 @@ const navigation = [
   { name: 'Upload Hub', href: '/upload', icon: UploadCloud },
   { name: 'Task Monitor', href: '/tasks', icon: ListTodo },
   { name: 'Query Engine', href: '/query', icon: Search },
-  { name: 'RAG Chatbot', href: '/rag_chatbot', icon: Bot }, // Added chatbot route
+  { name: 'RAG Chatbot', href: '/rag_chatbot', icon: Bot },
+  { name: 'Agentic Workflow', href: '/agent_workflow', icon: Workflow }, // Module 6 Isolated Route
 ];
 
 export default function Sidebar() {
