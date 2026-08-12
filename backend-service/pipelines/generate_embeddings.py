@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import json
 import numpy as np
 import chromadb
@@ -10,16 +11,28 @@ from sqlalchemy.orm import sessionmaker, joinedload
 from dotenv import load_dotenv
 from sentence_transformers import SentenceTransformer, CrossEncoder
 from rank_bm25 import BM25Okapi
-from models import Document, Page, Paragraph, CleanedCsvRecord
 
-# --- PATH & ENVIRONMENT SETUP ---
-load_dotenv()
-SCRIPT_DIR = Path(__file__).resolve().parent
+# ==========================================================================
+# 1. PATH CONFIGURATION & SYS.PATH INJECTION
+# ==========================================================================
+SCRIPT_DIR = Path(__file__).resolve().parent  # backend-service/pipelines
+BACKEND_DIR = SCRIPT_DIR.parent                # backend-service
+ROOT_DIR = BACKEND_DIR.parent                  # AI-Training root
 
-if SCRIPT_DIR.name in ["data_engineering", "data-engineering", "backend_service"]:
-    DB_PATH = SCRIPT_DIR.parent / "data-engineering" / "vector_db"
-else:
-    DB_PATH = SCRIPT_DIR / "data-engineering" / "vector_db"
+# Inject backend-service into sys.path so 'from core.models' works cleanly
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.append(str(BACKEND_DIR))
+
+# Load environment variables from Root and Backend
+load_dotenv(ROOT_DIR / ".env")
+load_dotenv(BACKEND_DIR / ".env")
+
+# Now safely import from core
+from core.models import Document, Page, Paragraph, CleanedCsvRecord
+
+# Points directly to root storage locations
+DB_PATH = ROOT_DIR / "vector_db"
+MODELS_DIR = ROOT_DIR / "local_models"
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 if not DATABASE_URL:
@@ -28,10 +41,9 @@ if not DATABASE_URL:
 engine = create_engine(DATABASE_URL)
 SessionLocal = sessionmaker(bind=engine)
 
-# --- MODEL LOADING ---
-SHARED_ROOT = SCRIPT_DIR.parent if SCRIPT_DIR.name in ["data_engineering", "backend_service"] else SCRIPT_DIR
-MODELS_DIR = SHARED_ROOT / "local_models"
-
+# ==========================================================================
+# 2. MODEL LOADING
+# ==========================================================================
 print(f"📦 Initializing Models from shared directory: {MODELS_DIR}")
 local_bi_path = MODELS_DIR / "all-MiniLM-L6-v2"
 local_cross_path = MODELS_DIR / "ms-marco-MiniLM-L-6-v2"
@@ -118,19 +130,17 @@ def expand_query_with_llm(user_query: str) -> str:
     if "production" in normalized or "pipeline" in normalized: return f"{normalized} deployment orchestrator cluster stream telemetry ingest"
     return f"{normalized} configuration architecture deployment interface specs"
 
-# --- 🔥 UPGRADED: INTELLIGENT TEXT & TABLE CHUNKING LOGIC 🔥 ---
+# --- INTELLIGENT TEXT & TABLE CHUNKING LOGIC ---
 def chunk_text_intelligently(text, max_words=40):
     """
     Breaks large blocks into precise chunks.
     Specifically engineered to detect PDF tables/lists and split them ROW BY ROW.
     """
-    # 1. Clean PDF Table formatting (convert extracted newlines/quotes to readable inline pipes)
     clean_text = text.replace('"\n,"', ' | ').replace('"\r\n,"', ' | ')
     clean_text = clean_text.replace('"\n', '\n').replace('"', '')
     
     chunks = []
     
-    # 2. TABLE DETECTION: If there are many newlines but no periods, it's a table/list!
     if clean_text.count('\n') >= 2 and clean_text.count('.') <= 1:
         lines = [line.strip() for line in clean_text.split('\n') if len(line.strip()) > 2]
         header = ""
@@ -139,7 +149,6 @@ def chunk_text_intelligently(text, max_words=40):
                 header = line  # Catch the table header row
                 continue
             
-            # Combine header + row so the chunk has full context!
             if header and '|' in line:
                 chunks.append(f"Table Data -> [{header}] : [{line}]")
             else:
@@ -147,7 +156,6 @@ def chunk_text_intelligently(text, max_words=40):
                 
         if chunks: return chunks
 
-    # 3. NORMAL PARAGRAPH PROCESSING
     clean_text = clean_text.replace('\n', ' ')
     clean_text = re.sub(r'\s+', ' ', clean_text)
     
@@ -161,7 +169,6 @@ def chunk_text_intelligently(text, max_words=40):
         
         words = sentence.split()
         
-        # Absolute hard-limit fallback
         if len(words) > max_words:
             if current_chunk:
                 chunks.append(" ".join(current_chunk))
@@ -184,7 +191,7 @@ def chunk_text_intelligently(text, max_words=40):
         
     return chunks
 
-# --- 2. STRUCTURE-AWARE CLEAN CHUNKING ---
+# --- STRUCTURE-AWARE CLEAN CHUNKING ---
 def generate_structure_aware_chunks(session):
     chunks = []
     paragraphs = session.query(Paragraph).options(
@@ -240,7 +247,7 @@ def generate_csv_aware_chunks(session):
             continue
     return chunks
 
-# --- 3. PERSISTENT VECTOR STORE ---
+# --- PERSISTENT VECTOR STORE ---
 def build_persistent_index(chunks, model):
     chroma_client = chromadb.PersistentClient(path=str(DB_PATH))
     collection = chroma_client.get_or_create_collection(name="pdf_documents", metadata={"hnsw:space": "cosine"})
@@ -259,7 +266,7 @@ def normalize_metadata_filter(metadata_filter):
     if len(metadata_filter) > 1: return {"$and": [{k: v} for k, v in metadata_filter.items()]}
     return metadata_filter
 
-# --- 4. RETRIEVAL & HYBRID RERANKING ---
+# --- RETRIEVAL & HYBRID RERANKING ---
 def semantic_search(query_str, collection, model, top_k=3, metadata_filter=None):
     filter_to_use = normalize_metadata_filter(metadata_filter)
     res = collection.query(query_embeddings=model.encode([query_str]).tolist(), n_results=top_k, where=filter_to_use)
@@ -312,7 +319,7 @@ def rerank_hybrid_results(query_str, candidates, reranker, top_k=3, target_emp_i
             
     return sorted(candidates, key=lambda x: x["rerank_score"], reverse=True)[:top_k]
 
-# --- 5. ENTERPRISE OFFLINE EVALUATION BENCHMARK METRICS ---
+# --- ENTERPRISE OFFLINE EVALUATION BENCHMARK METRICS ---
 def run_offline_evaluation_benchmark(chunks_cache, collection):
     golden_dataset = [
         {"query": "production pipeline integration error logs", "expected_document": "pipeline_diagnostics.pdf"},

@@ -1,4 +1,3 @@
-import os
 import sys
 import re
 import time  # Added for latency tracking and performance metrics
@@ -15,20 +14,21 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 
 # --- PATH ENVIRONMENT SETUP ---
 current_dir = Path(__file__).resolve().parent
-root_dir = current_dir.parent
+backend_dir = current_dir.parent
+root_dir = backend_dir.parent
 
-env_path = current_dir / ".env"
+env_path = root_dir / ".env"
 if not env_path.exists():
-    env_path = root_dir / ".env"
+    env_path = backend_dir / ".env"
 load_dotenv(dotenv_path=env_path)
 
-data_eng_path = str(root_dir / "data-engineering")
-if data_eng_path not in sys.path:
-    sys.path.append(data_eng_path)
+backend_path = str(backend_dir)
+if backend_path not in sys.path:
+    sys.path.append(backend_path)
 
-import retrieval_router
-import generate_embeddings
-import database_agent  # Import specialized relational database engine
+import api.retrieval_router
+import pipelines.generate_embeddings
+import agents.database_agent  # Import specialized relational database engine
 
 router = APIRouter()
 
@@ -159,13 +159,13 @@ async def generate_rag_response(payload: RAGChatRequest):
         
         return cached_result
         
-    session = retrieval_router.SessionLocal()
+    session = api.retrieval_router.SessionLocal()
     
-    collection = getattr(retrieval_router, 'collection', None)
-    chunks_cache = getattr(retrieval_router, 'chunks_cache', [])
-    RETRIEVAL_CONFIG = getattr(retrieval_router, 'RETRIEVAL_CONFIG', {})
-    embedding_model = getattr(generate_embeddings, 'embedding_model', None)
-    reranker_model = getattr(generate_embeddings, 'reranker_model', None)
+    collection = getattr(api.retrieval_router, 'collection', None)
+    chunks_cache = getattr(api.retrieval_router, 'chunks_cache', [])
+    RETRIEVAL_CONFIG = getattr(api.retrieval_router, 'RETRIEVAL_CONFIG', {})
+    embedding_model = getattr(pipelines.generate_embeddings, 'embedding_model', None)
+    reranker_model = getattr(pipelines.generate_embeddings, 'reranker_model', None)
 
     if collection is None or embedding_model is None:
         missing = [k for k, v in [("collection", collection), ("embedding_model", embedding_model)] if v is None]
@@ -207,7 +207,7 @@ async def generate_rag_response(payload: RAGChatRequest):
         sql_context_texts = []
         
         if is_database_query:
-            sql_context_texts, db_citations = database_agent.fetch_sql_context(
+            sql_context_texts, db_citations = agents.database_agent.fetch_sql_context(
                 session, search_query.lower(), emp_id, ticket_id
             )
             citations.extend(db_citations)
@@ -228,16 +228,16 @@ async def generate_rag_response(payload: RAGChatRequest):
         top_results = []
         
         if not skip_vector_search:
-            normalized = generate_embeddings.optimize_query(search_query)
-            expanded = generate_embeddings.expand_query_with_llm(normalized)
+            normalized = pipelines.generate_embeddings.optimize_query(search_query)
+            expanded = pipelines.generate_embeddings.expand_query_with_llm(normalized)
             
-            hybrid_cands = generate_embeddings.hybrid_rrf_search(
+            hybrid_cands = pipelines.generate_embeddings.hybrid_rrf_search(
                 normalized, collection, chunks_cache, embedding_model, 
                 top_k=RETRIEVAL_CONFIG.get("MAX_RRF_CANDIDATES", 20), 
                 metadata_filter=None 
             )
             
-            top_results = generate_embeddings.rerank_hybrid_results(
+            top_results = pipelines.generate_embeddings.rerank_hybrid_results(
                 expanded, [dict(i) for i in hybrid_cands], reranker_model, 
                 top_k=5, target_emp_id=emp_id
             )

@@ -8,8 +8,8 @@ from sqlalchemy import text
 import chromadb
 
 # Internal project imports
-from database import SessionLocal
-from generate_embeddings import (
+from core.database import SessionLocal
+from pipelines.generate_embeddings import (
     generate_structure_aware_chunks,
     optimize_query,
     expand_query_with_llm,
@@ -53,14 +53,12 @@ def initialize_retrieval_system(base_dir: str):
     try:
         print(f"⚡ Module 4 retrieval systems detected. Initializing engine context...")
         
-        # Determine the absolute path to the data-engineering directory
+        # ---> FIXED PATH LOGIC <---
+        # Determine the absolute path to the root directory
         base_path = Path(base_dir).resolve()
-        target_eng_dir = base_path / "data-engineering"
-        
-        if not target_eng_dir.exists():
-            target_eng_dir = base_path.parent / "data-engineering"
+        root_dir = base_path.parent 
             
-        absolute_db_path = target_eng_dir / "vector_db"
+        absolute_db_path = root_dir / "vector_db"
         
         if not absolute_db_path.exists():
             print(f"❌ ERROR: Cannot locate vector_db folder at {absolute_db_path}")
@@ -84,9 +82,16 @@ def initialize_retrieval_system(base_dir: str):
             for r in csv_records:
                 if r[1]:
                     items = [f"{k}: {v}" for k, v in r[1].items()]
+                    
+                    # FIX 1: Add ID and Name to metadata so the router can find them
                     chunks_cache.append({
                         "text": f"CSV Record from {r[0]} -> " + ", ".join(items),
-                        "metadata": {"document_name": r[0], "page_number": 1}
+                        "metadata": {
+                            "document_name": r[0], 
+                            "page_number": 1,
+                            "employee_id": str(r[1].get("EmployeeID", "")),
+                            "employee_name": str(r[1].get("Name", "")).lower()
+                        }
                     })
                     loaded_count += 1
             print(f"📊 SUCCESS: Loaded {loaded_count} CSV records.")
@@ -178,6 +183,16 @@ async def retrieve_and_evaluate_strategies(payload: Module4SearchQueryRequest):
         # Step 0: Extract specific metadata filters (e.g., targeting a specific document or Employee ID)
         dynamic_filter = get_source_filter(user_query, session, embedding_model, cfg["ROUTING_THRESHOLD"])
         emp_id = extract_employee_id(user_query)
+        
+        # FIX 2: Intercept name searches and map them to their real ID from the cache
+        if "employee" in user_query.lower():
+            name_match = re.search(r'employee[_\s]*(\d+)', user_query.lower())
+            if name_match:
+                target_name = f"employee_{name_match.group(1)}"
+                for chunk in chunks_cache:
+                    if chunk.get("metadata", {}).get("employee_name") == target_name:
+                        emp_id = chunk.get("metadata", {}).get("employee_id")
+                        break
         
         filter_conditions = []
         if dynamic_filter:

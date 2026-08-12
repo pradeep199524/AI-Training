@@ -1,4 +1,6 @@
 import os
+import re
+import sys
 import logging
 import json
 import gc
@@ -6,13 +8,28 @@ import pandas as pd
 import pdfplumber
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from models import Base, Document, Page, Paragraph, CleanedCsvRecord
 
-# 1. Load Environment Configurations cleanly from .env file
+# ==========================================================================
+# 1. PATH CONFIGURATION (UPDATED FOR SUB-FOLDER EXECUTION)
+# ==========================================================================
+current_dir = os.path.dirname(os.path.abspath(__file__))  # backend-service/pipelines
+backend_dir = os.path.dirname(current_dir)                # backend-service
+root_dir = os.path.dirname(backend_dir)                   # AI-Training root
+
+# Inject backend-service into sys.path so Python can find core.models
+if backend_dir not in sys.path:
+    sys.path.append(backend_dir)
+
+from core.models import Base, Document, Page, Paragraph, CleanedCsvRecord
+
+# Load Environment Configurations cleanly from .env file
 from dotenv import load_dotenv
-load_dotenv()
+load_dotenv(os.path.join(root_dir, ".env"))
+load_dotenv(os.path.join(backend_dir, ".env"))
 
-# 2. Pipeline Fault Tolerance & Logging Setup
+# ==========================================================================
+# 2. PIPELINE FAULT TOLERANCE & LOGGING SETUP
+# ==========================================================================
 logging.basicConfig(
     filename='pipeline.log',
     level=logging.INFO,
@@ -31,8 +48,8 @@ engine = create_engine(DATABASE_URL)
 SessionLocal = sessionmaker(bind=engine)
 
 def process_pdf(pdf_filename, session):
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    pdf_path = os.path.join(base_dir, "data", pdf_filename)
+    # Fixed Path: Points directly to AI-Training/data
+    pdf_path = os.path.join(root_dir, "data", pdf_filename)
     
     if not os.path.exists(pdf_path):
         logging.error(f"File skipped. Path does not exist: {pdf_path}")
@@ -152,8 +169,8 @@ def process_pdf(pdf_filename, session):
         return False
     
 def process_csv(csv_filename, session):
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    csv_path = os.path.join(base_dir, "data", csv_filename)
+    # Fixed Path: Points directly to AI-Training/data
+    csv_path = os.path.join(root_dir, "data", csv_filename)
     
     if not os.path.exists(csv_path):
         logging.error(f"File skipped. Path does not exist: {csv_path}")
@@ -181,10 +198,8 @@ def process_csv(csv_filename, session):
             session.flush()
 
         for _, row in df.iterrows():
-            # Convert row to dictionary
             raw_dict = row.to_dict()
             
-            # 🔥 BULLETPROOF FIX: Scrub all NaN values out of the dictionary values
             clean_dict = {
                 k: (None if pd.isna(v) else v) 
                 for k, v in raw_dict.items()

@@ -1,13 +1,18 @@
+# backend-service/models.py
 import uuid
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from pydantic import BaseModel, Field
 from sqlalchemy import Column, Integer, String, ForeignKey, Text, Index, DateTime
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
-# 1. Import JSONB specifically for PostgreSQL features
-from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import declarative_base, relationship
 
-Base = declarative_base()
+# Import Base from database.py so all models share the same engine metadata
+from core.database import Base
 
+
+# ==========================================
+# DATA ENGINEERING & DOCUMENT MODELS
+# ==========================================
 
 class Document(Base):
     __tablename__ = 'documents'
@@ -24,8 +29,6 @@ class Page(Base):
     id = Column(Integer, primary_key=True)
     document_id = Column(Integer, ForeignKey('documents.id', ondelete='CASCADE'), nullable=False)
     page_number = Column(Integer, nullable=False)
-
-    # 2. Change Column from JSON to JSONB
     raw_json_content = Column(JSONB, nullable=False)
 
     document = relationship("Document", back_populates="pages")
@@ -48,10 +51,17 @@ class CleanedCsvRecord(Base):
 
     id = Column(Integer, primary_key=True)
     source_csv = Column(String, nullable=False)
-
-    # 2. Change Column from JSON to JSONB
     row_data = Column(JSONB, nullable=False)
 
+
+# GIN Indexes for fast JSONB querying in PostgreSQL
+Index('ix_pages_raw_json', Page.raw_json_content, postgresql_using='gin')
+Index('ix_csv_row_data', CleanedCsvRecord.row_data, postgresql_using='gin')
+
+
+# ==========================================
+# BUSINESS RECORDS (TICKETS)
+# ==========================================
 
 class Ticket(Base):
     __tablename__ = 'tickets'
@@ -64,12 +74,8 @@ class Ticket(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
-# --- Basic Indexing Setup ---
-Index('ix_pages_raw_json', Page.raw_json_content, postgresql_using='gin')
-Index('ix_csv_row_data', CleanedCsvRecord.row_data, postgresql_using='gin')
-
 # ==========================================
-# NEW TABLES FOR CHAT HISTORY (MEMORY)
+# CHAT HISTORY / RAG MEMORY MODELS
 # ==========================================
 
 class ChatSession(Base):
@@ -92,3 +98,27 @@ class ChatMessage(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     session = relationship("ChatSession", back_populates="messages")
+
+
+# ==========================================
+# PYDANTIC REQUEST/RESPONSE SCHEMAS
+# ==========================================
+
+class IngestionRequest(BaseModel):
+    filename: str = Field(..., min_length=1, description="Target file name sitting inside data-engineering/data/")
+
+    class Config:
+        json_schema_extra = {
+            "example": {"filename": "production_customer_feeds.csv"}
+        }
+
+
+class TicketCreate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    customer_name: str = Field(..., min_length=1, max_length=200)
+    description: str = Field(..., min_length=1)
+    status: str = Field(default="new", max_length=50)
+
+
+class TicketUpdate(TicketCreate):
+    pass

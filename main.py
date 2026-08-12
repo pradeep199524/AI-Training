@@ -6,26 +6,43 @@ import logging
 import shutil
 import traceback
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, Response, HTTPException, status, UploadFile, File
+
+from fastapi import FastAPI, HTTPException, status, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
-from dotenv import load_dotenv
-from celery.result import AsyncResult
 from celery import Celery
+from celery.result import AsyncResult
+from starlette.middleware.base import BaseHTTPMiddleware
 
-# Internal project imports
-from database import SessionLocal, engine
+# ==========================================================================
+# 1. PATH CONFIGURATION (UPDATED FOR ROOT LEVEL)
+# ==========================================================================
 base_dir = os.path.dirname(os.path.abspath(__file__))
-sys.path.append(os.path.join(base_dir, "..", "data-engineering"))
+backend_dir = os.path.join(base_dir, "backend-service")
 
-from models import Base, Document, Ticket
-from retrieval_router import router as retrieval_router, initialize_retrieval_system
-from rag_api import router as rag_router
+# Inject backend-service into sys.path so Python can find your modules 
+# without needing to rename the folder to remove the hyphen.
+sys.path.append(backend_dir)
+sys.path.append(os.path.join(backend_dir, "data-engineering"))
 
-# 2. Import the new Agentic router (Module 6)
-from agent_api import agent_router
+# ==========================================================================
+# 2. IMPORTS (Updated for modular backend-service sub-folders)
+# ==========================================================================
+from core.database import SessionLocal, engine
+from core.models import (
+    Base,
+    Document,
+    Ticket,
+    TicketCreate,
+    TicketUpdate,
+    IngestionRequest
+)
+from core.middleware import correlation_id_middleware, CorrelationIdFilter
+from api.retrieval_router import router as retrieval_router, initialize_retrieval_system
+from api.rag_api import router as rag_router
+from api.agent_api import agent_router
 
 load_dotenv()
 
@@ -34,13 +51,14 @@ load_dotenv()
 # ==========================================================================
 logger = logging.getLogger("pipeline")
 logger.setLevel(logging.INFO)
+logger.addFilter(CorrelationIdFilter())
+
 if not logger.handlers:
     log_handler = logging.FileHandler("pipeline.log")
     log_formatter = logging.Formatter('%(asctime)s - %(levelname)s - [ID: %(correlation_id)s] - %(message)s')
     log_handler.setFormatter(log_formatter)
     logger.addHandler(log_handler)
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # ==========================================================================
 # LIFESPAN (STARTUP/SHUTDOWN) MANAGEMENT
@@ -50,7 +68,7 @@ async def lifespan(app: FastAPI):
     # --- STARTUP PHASE ---
     print("🚀 Server starting: Initializing Retrieval Engine...")
     try:
-        initialize_retrieval_system(BASE_DIR)
+        initialize_retrieval_system(backend_dir)  # Passed backend_dir here
     except Exception as e:
         print(f"❌ Critical Engine Initialization Failed on Startup: {str(e)}")
     yield
@@ -64,8 +82,10 @@ app = FastAPI(
     title="Data Engineering Microservice Framework",
     description="Module 2 API Engine exposing ingestion, traceability, and business record workflows.",
     version="2.0.0",
-    lifespan=lifespan  # ✅ Correctly bound lifespan to the running app instance
+    lifespan=lifespan
 )
+
+app.add_middleware(BaseHTTPMiddleware, dispatch=correlation_id_middleware)
 
 app.add_middleware(
     CORSMiddleware,
@@ -93,52 +113,6 @@ celery_client = Celery(
 # Initialize Relational Database Schemas
 Base.metadata.create_all(engine)
 
-
-# ==========================================================================
-# PYDANTIC SCHEMAS / VALIDATORS
-# ==========================================================================
-class IngestionRequest(BaseModel):
-    filename: str = Field(..., min_length=1, description="Target file name sitting inside data-engineering/data/")
-
-    class Config:
-        json_schema_extra = {
-            "example": {"filename": "production_customer_feeds.csv"}
-        }
-
-
-class TicketCreate(BaseModel):
-    title: str = Field(..., min_length=1, max_length=200)
-    customer_name: str = Field(..., min_length=1, max_length=200)
-    description: str = Field(..., min_length=1)
-    status: str = Field(default="new", max_length=50)
-
-
-class TicketUpdate(TicketCreate):
-    pass
-
-
-# ==========================================================================
-# CORE APPS MIDDLEWARE
-# ==========================================================================
-@app.middleware("http")
-async def add_correlation_id_and_logging(request: Request, call_next):
-    correlation_id = request.headers.get("X-Correlation-ID", str(uuid.uuid4()))
-    old_factory = logging.getLogRecordFactory()
-
-    def record_factory(*args, **kwargs):
-        record = old_factory(*args, **kwargs)
-        record.correlation_id = correlation_id
-        return record
-
-    logging.setLogRecordFactory(record_factory)
-
-    logger.info(f"HTTP Request Picked Up: {request.method} {request.url.path}")
-    response: Response = await call_next(request)
-    response.headers["X-Correlation-ID"] = correlation_id
-    logger.info(f"HTTP Response Generated. Status: {response.status_code}")
-    return response
-
-
 # ==========================================================================
 # API ENDPOINTS
 # ==========================================================================
@@ -151,7 +125,8 @@ async def health_check():
 @app.post("/api/v1/ingest/pdf", status_code=status.HTTP_202_ACCEPTED, tags=["Queue Ingestion Triggers"])
 async def trigger_pdf_ingestion(payload: IngestionRequest):
     correlation_id = str(uuid.uuid4())
-    file_path = os.path.join(base_dir, "..", "data-engineering", "data", payload.filename)
+    # <--- FIXED PATH: Using base_dir
+    file_path = os.path.join(base_dir, "data", payload.filename)
 
     if not os.path.exists(file_path):
         logger.error(f"Ingestion Aborted. File not found at location: {payload.filename}")
@@ -172,7 +147,8 @@ async def trigger_pdf_ingestion(payload: IngestionRequest):
 @app.post("/api/v1/ingest/csv", status_code=status.HTTP_202_ACCEPTED, tags=["Queue Ingestion Triggers"])
 async def trigger_csv_ingestion(payload: IngestionRequest):
     correlation_id = str(uuid.uuid4())
-    file_path = os.path.join(base_dir, "..", "data-engineering", "data", payload.filename)
+    # <--- FIXED PATH: Using base_dir
+    file_path = os.path.join(base_dir, "data", payload.filename)
 
     if not os.path.exists(file_path):
         logger.error(f"Ingestion Aborted. File not found at location: {payload.filename}")
@@ -207,7 +183,8 @@ async def list_documents(limit: int = 20):
             for doc in docs
         ]
         
-        data_dir = os.path.join(base_dir, "..", "data-engineering", "data")
+        # <--- FIXED PATH: Using base_dir
+        data_dir = os.path.join(base_dir, "data")
         total_uploaded_files = 0
         
         if os.path.exists(data_dir):
@@ -231,7 +208,8 @@ async def list_documents(limit: int = 20):
 async def list_available_files(extensions: str = "pdf,csv"):
     try:
         exts = [e.strip().lower() for e in extensions.split(',') if e.strip()]
-        data_dir = os.path.join(base_dir, "..", "data-engineering", "data")
+        # <--- FIXED PATH: Using base_dir
+        data_dir = os.path.join(base_dir, "data")
         files = []
         if os.path.exists(data_dir):
             for fname in os.listdir(data_dir):
@@ -352,83 +330,6 @@ async def fetch_pdf_records(source_file: str = None, limit: int = 10):
     finally:
         session.close()
 
-
-@app.get("/api/v1/tickets", tags=["Business Records"])
-async def list_tickets():
-    session = SessionLocal()
-    try:
-        tickets = session.query(Ticket).order_by(Ticket.id.desc()).all()
-        payload = [
-            {
-                "id": ticket.id,
-                "title": ticket.title,
-                "customer_name": ticket.customer_name,
-                "description": ticket.description,
-                "status": ticket.status,
-            }
-            for ticket in tickets
-        ]
-        return {"count": len(payload), "data": payload}
-    except Exception as exc:
-        logger.error(f"Ticket listing failed: {str(exc)}")
-        raise HTTPException(status_code=500, detail="Unable to retrieve tickets.") from exc
-    finally:
-        session.close()
-
-
-@app.post("/api/v1/tickets", status_code=status.HTTP_201_CREATED, tags=["Business Records"])
-async def create_ticket(payload: TicketCreate):
-    session = SessionLocal()
-    try:
-        ticket = Ticket(**payload.model_dump())
-        session.add(ticket)
-        session.commit()
-        session.refresh(ticket)
-        return {
-            "id": ticket.id,
-            "title": ticket.title,
-            "customer_name": ticket.customer_name,
-            "description": ticket.description,
-            "status": ticket.status,
-        }
-    except Exception as exc:
-        session.rollback()
-        logger.error(f"Ticket creation failed: {str(exc)}")
-        raise HTTPException(status_code=500, detail="Unable to create ticket.") from exc
-    finally:
-        session.close()
-
-
-@app.put("/api/v1/tickets/{ticket_id}", tags=["Business Records"])
-async def update_ticket(ticket_id: int, payload: TicketUpdate):
-    session = SessionLocal()
-    try:
-        ticket = session.get(Ticket, ticket_id)
-        if not ticket:
-            raise HTTPException(status_code=404, detail="Ticket not found")
-
-        for key, value in payload.model_dump().items():
-            setattr(ticket, key, value)
-
-        session.commit()
-        session.refresh(ticket)
-        return {
-            "id": ticket.id,
-            "title": ticket.title,
-            "customer_name": ticket.customer_name,
-            "description": ticket.description,
-            "status": ticket.status,
-        }
-    except HTTPException:
-        raise
-    except Exception as exc:
-        session.rollback()
-        logger.error(f"Ticket update failed: {str(exc)}")
-        raise HTTPException(status_code=500, detail="Unable to update ticket.") from exc
-    finally:
-        session.close()
-
-
 @app.delete("/api/v1/records/csv/{record_id}", tags=["Data Engine Lookups"])
 async def delete_csv_record(record_id: int):
     session = SessionLocal()
@@ -448,28 +349,8 @@ async def delete_csv_record(record_id: int):
         session.close()
 
 
-@app.delete("/api/v1/tickets/{ticket_id}", tags=["Business Records"])
-async def delete_ticket(ticket_id: int):
-    session = SessionLocal()
-    try:
-        ticket = session.get(Ticket, ticket_id)
-        if not ticket:
-            raise HTTPException(status_code=404, detail="Ticket not found")
-        session.delete(ticket)
-        session.commit()
-        return {"status": "success", "message": f"Ticket {ticket_id} deleted."}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        session.rollback()
-        logger.error(f"Ticket deletion failed: {str(exc)}")
-        raise HTTPException(status_code=500, detail="Unable to delete ticket.") from exc
-    finally:
-        session.close()
-
-
 @app.post("/api/v1/upload/file")
-async def upload_file(file: UploadFile = File(...)):
+def upload_file(file: UploadFile = File(...)):
     if not file.filename:
         raise HTTPException(status_code=400, detail="A filename is required")
 
@@ -477,9 +358,11 @@ async def upload_file(file: UploadFile = File(...)):
     if extension not in {".pdf", ".csv"}:
         raise HTTPException(status_code=400, detail="Only .pdf and .csv files are supported")
 
-    save_path = os.path.join(base_dir, "..", "data-engineering", "data", file.filename)
+    # <--- FIXED PATH: Using base_dir
+    save_path = os.path.join(base_dir, "data", file.filename)
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
 
+    # Safely stream and write the uploaded file contents to disk in binary chunks
     with open(save_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
@@ -531,7 +414,8 @@ async def get_task_status(task_id: str):
 async def delete_document_and_file(filename: str):
     session = SessionLocal()
     try:
-        file_path = os.path.join(base_dir, "..", "data-engineering", "data", filename)
+        # <--- FIXED PATH: Using base_dir
+        file_path = os.path.join(base_dir, "data", filename)
         
         if os.path.exists(file_path):
             try:
@@ -559,5 +443,100 @@ async def delete_document_and_file(filename: str):
         session.rollback()
         logger.error(f"CRITICAL ERROR deleting {filename}: {traceback.format_exc()}")
         raise HTTPException(status_code=500, detail="Database or file system error occurred. Check logs.")
+    finally:
+        session.close()
+
+
+# Ticket CRUD
+
+@app.get("/api/v1/tickets", tags=["Business Records"])
+async def list_tickets():
+    session = SessionLocal()
+    try:
+        tickets = session.query(Ticket).order_by(Ticket.id.desc()).all()
+        payload = [
+            {
+                "id": ticket.id,
+                "title": ticket.title,
+                "customer_name": ticket.customer_name,
+                "description": ticket.description,
+                "status": ticket.status,
+            }
+            for ticket in tickets
+        ]
+        return {"count": len(payload), "data": payload}
+    except Exception as exc:
+        logger.error(f"Ticket listing failed: {str(exc)}")
+        raise HTTPException(status_code=500, detail="Unable to retrieve tickets.") from exc
+    finally:
+        session.close()
+
+@app.post("/api/v1/tickets", status_code=status.HTTP_201_CREATED, tags=["Business Records"])
+async def create_ticket(payload: TicketCreate):
+    session = SessionLocal()
+    try:
+        ticket = Ticket(**payload.model_dump())
+        session.add(ticket)
+        session.commit()
+        session.refresh(ticket)
+        return {
+            "id": ticket.id,
+            "title": ticket.title,
+            "customer_name": ticket.customer_name,
+            "description": ticket.description,
+            "status": ticket.status,
+        }
+    except Exception as exc:
+        session.rollback()
+        logger.error(f"Ticket creation failed: {str(exc)}")
+        raise HTTPException(status_code=500, detail="Unable to create ticket.") from exc
+    finally:
+        session.close()
+
+@app.put("/api/v1/tickets/{ticket_id}", tags=["Business Records"])
+async def update_ticket(ticket_id: int, payload: TicketUpdate):
+    session = SessionLocal()
+    try:
+        ticket = session.get(Ticket, ticket_id)
+        if not ticket:
+            raise HTTPException(status_code=404, detail="Ticket not found")
+
+        for key, value in payload.model_dump().items():
+            setattr(ticket, key, value)
+
+        session.commit()
+        session.refresh(ticket)
+        return {
+            "id": ticket.id,
+            "title": ticket.title,
+            "customer_name": ticket.customer_name,
+            "description": ticket.description,
+            "status": ticket.status,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        session.rollback()
+        logger.error(f"Ticket update failed: {str(exc)}")
+        raise HTTPException(status_code=500, detail="Unable to update ticket.") from exc
+    finally:
+        session.close()
+
+@app.delete("/api/v1/tickets/{ticket_id}", tags=["Business Records"])
+async def delete_ticket(ticket_id: int):
+    session = SessionLocal()
+    try:
+        ticket = session.get(Ticket, ticket_id)
+        if not ticket:
+            raise HTTPException(status_code=404, detail="Ticket not found")
+        session.delete(ticket)
+        session.commit()
+        return {"status": "success", "message": f"Ticket {ticket_id} deleted."}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        session.rollback()
+        logger.error(f"Ticket deletion failed: {str(exc)}")
+        raise HTTPException(status_code=500, detail="Unable to delete ticket.") from exc
     finally:
         session.close()

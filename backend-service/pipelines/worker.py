@@ -6,14 +6,17 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy import create_engine
 from dotenv import load_dotenv
 
-load_dotenv()
-
 # --- CRITICAL PATH BRIDGE ---
-# Dynamically append the Module 1 folder into Python's path so we can import its execution functions
-base_dir = os.path.dirname(os.path.abspath(__file__))
-sys.path.append(os.path.join(base_dir, "..", "data-engineering"))
+# Inject backend-service into Python's path so Celery can find the pipelines and core folders
+current_dir = os.path.dirname(os.path.abspath(__file__))
+backend_dir = os.path.dirname(current_dir)
+if backend_dir not in sys.path:
+    sys.path.append(backend_dir)
 
-from pipeline import process_pdf, process_csv
+load_dotenv(os.path.join(backend_dir, ".env"))
+
+# Import directly from the new pipelines sub-folder
+from pipelines.pipeline import process_pdf, process_csv
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 DATABASE_URL = os.getenv("DATABASE_URL")
